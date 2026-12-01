@@ -40,5 +40,26 @@ jobs:
             exit 0
           fi
 
-          git merge --no-edit "upstream/${TARGET_BRANCH}"
+          # 合并；go.sum 是生成文件，冲突时合并两侧条目（并集去重）后继续，
+          # 避免依赖微调就卡住整次同步。其它文件冲突无法自动处理，失败等人工。
+          if ! git merge --no-edit "upstream/${TARGET_BRANCH}"; then
+            conflicts="$(git diff --name-only --diff-filter=U)"
+            if [ -z "$conflicts" ]; then
+              echo "::error::git merge 失败但没有可识别的冲突"
+              exit 1
+            fi
+            for f in $conflicts; do
+              if [ "$f" = "go.sum" ]; then
+                { git show ":2:go.sum" 2>/dev/null || true; git show ":3:go.sum" 2>/dev/null || true; } | sort -u > go.sum
+                git add go.sum
+                echo "已自动合并 go.sum 冲突（两侧并集）"
+              else
+                echo "::error::无法自动解决的合并冲突: $f"
+                git merge --abort
+                exit 1
+              fi
+            done
+            git commit --no-edit
+          fi
+
           git push origin "HEAD:${TARGET_BRANCH}"
