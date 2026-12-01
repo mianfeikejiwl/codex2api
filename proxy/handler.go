@@ -160,13 +160,13 @@ func selectionOptionsForRequestWithProvider(c *gin.Context, model string, policy
 // selectionOptionsForCandidatePool 组装选号上下文，并由入口声明候选池是否已显式排除
 // Antigravity 账号（antigravityExcluded）。
 //
-// 排除时只保留 Policy、不带 Provider：这类入口（compact 执行器、native remote
+// 排除时保留模型和 Policy，不带 Provider：这类入口（compact 执行器、native remote
 // compaction）的候选只剩 Codex 官方与 relay 账号，而 Antigravity 渠道 Key 打到这些
 // 入口时 requestUpstreamChannel 仍是 antigravity，沿用请求渠道就会让 Store 侧对
 // Codex relay 候选套用 Antigravity 加权打分，并绕过 spread / HRW 一致哈希。
 func selectionOptionsForCandidatePool(c *gin.Context, model string, policy auth.DispatchPolicy, antigravityExcluded bool) auth.SelectionOptions {
 	if antigravityExcluded {
-		return auth.SelectionOptions{Policy: policy}
+		return auth.SelectionOptions{Model: strings.TrimSpace(model), Policy: policy}
 	}
 	return selectionOptionsForRequest(c, model, policy)
 }
@@ -524,9 +524,11 @@ func (h *Handler) applyUpstreamChannelFilterWithGate(c *gin.Context, effectiveMo
 		return combine(claudeChannelAccountFilterWithGate(effectiveModel, gate))
 	case database.UpstreamChannelKiro:
 		return combine(kiroChannelAccountFilterWithGate(effectiveModel, gate))
+	case database.UpstreamChannelOpenCode:
+		return combine(openCodeChannelAccountFilterWithGate(effectiveModel, gate))
 	case database.UpstreamChannelCodex:
 		return func(account *auth.Account) bool {
-			if account == nil || account.IsGrokAPI() || account.IsAntigravityAPI() || account.IsClaudeOAuth() || account.IsKiro() {
+			if account == nil || account.IsGrokAPI() || account.IsAntigravityAPI() || account.IsClaudeOAuth() || account.IsKiro() || account.IsOpenCode() {
 				return false
 			}
 			return filter == nil || filter(account)
@@ -615,9 +617,9 @@ func accountFilterForResponsesModelWithGate(originalModel string, effectiveModel
 func accountFilterForCompactResponsesModelWithOriginal(originalModel string, effectiveModel string, allowCodexAccounts bool) auth.AccountFilter {
 	inner := accountFilterForInlineCompactionModelWithOriginal(originalModel, effectiveModel, allowCodexAccounts)
 	return func(account *auth.Account) bool {
-		// The dedicated compact executor has no Grok or Kiro adapter. Inline compaction
+		// The dedicated compact executor has no Grok, Kiro, or OpenCode adapter. Inline compaction
 		// on ordinary Responses has a separate provider capability boundary.
-		return account != nil && !account.IsGrokAPI() && !account.IsKiro() && inner(account)
+		return account != nil && !account.IsGrokAPI() && !account.IsKiro() && !account.IsOpenCode() && inner(account)
 	}
 }
 
@@ -699,6 +701,9 @@ func relayAccountSupportsModel(account *auth.Account, model string) bool {
 	if account.IsKiro() {
 		return kiroAccountSupportsModel(account, model)
 	}
+	if account.IsOpenCode() {
+		return openCodeAccountSupportsModel(account, model)
+	}
 	if account.IsAntigravityAPI() {
 		if !account.AntigravityDispatchEnabled() {
 			return false
@@ -761,8 +766,11 @@ func (h *Handler) modelSupportedByAccountMapping(model string) bool {
 			}
 			continue
 		}
-		// Kiro 账号直接服务自己目录里的模型（含 claude-*），不需要先配映射。
+		// Kiro / OpenCode 账号直接服务自己目录里的模型，不需要先配映射。
 		if account.IsKiro() && kiroAccountSupportsModel(account, model) {
+			return true
+		}
+		if account.IsOpenCode() && openCodeAccountSupportsModel(account, model) {
 			return true
 		}
 		mappedModel, ok := resolveAccountModelMapping(account, model)
@@ -966,12 +974,20 @@ func usageLogErrorMessageImpl(statusCode int, body []byte, trustedText bool) str
 		message = raw
 	}
 
-	parts := make([]string, 0, 3)
+	rpcStatus, rpcDetails := formatGoogleRPCErrorSummary(statusCode, body)
+	if errType == "" && rpcStatus != "" {
+		errType = rpcStatus
+	}
+
+	parts := make([]string, 0, 4)
 	if code != "" {
 		parts = append(parts, code)
 	}
 	if errType != "" && errType != code {
 		parts = append(parts, errType)
+	}
+	if rpcDetails != "" {
+		parts = append(parts, rpcDetails)
 	}
 	parts = append(parts, message)
 	return security.SafeTruncate(security.SanitizeLog(strings.Join(parts, " · ")), 600)
@@ -1717,6 +1733,8 @@ func (h *Handler) logUsage(input *database.UsageLogInput) {
 					input.Channel = database.UpstreamChannelClaude
 				case acc.IsKiro():
 					input.Channel = database.UpstreamChannelKiro
+				case acc.IsOpenCode():
+					input.Channel = database.UpstreamChannelOpenCode
 				}
 			}
 		}
@@ -3703,7 +3721,7 @@ func isRetryableStatus(code int) bool {
 
 func shouldRetryHTTPStatus(statusCode int, body []byte, generalRetries *int, rateLimitRetries *int, maxGeneralRetries, maxRateLimitRetries int, policies ...database.ContinuousRetryPolicy) bool {
 	policy := continuousRetryPolicyForCall(policies)
-	if isExplicitUpstreamCyberPolicy(body) {
+	if isExplicitUpstreamCyberPolicy(body) || isInvalidInputImagePayload(body) {
 		return false
 	}
 	if isExplicitUpstreamSafetyPolicy(body) && !policy.CatchesAllUpstreamFailures() {
@@ -3756,7 +3774,7 @@ func shouldRetryRequestError(err error, generalRetries *int, maxGeneralRetries i
 // ErrUpstream(0, ..., cause) for failures from http.Client.Do; those remain
 // retryable even though a status-less Error cannot set Retryable by status.
 func isRetryableRequestError(err error) bool {
-	if err == nil {
+	if err == nil || isInvalidInputImageRequestError(err) {
 		return false
 	}
 	if errors.Is(err, context.Canceled) {
@@ -4795,6 +4813,7 @@ func (h *Handler) Responses(c *gin.Context) {
 					AccountID: account.ID(), AttemptIndex: attempt + 1,
 				}))
 				decision := h.applyCooldownForModel(account, resp.StatusCode, errBody, resp, attemptEffectiveModel)
+				logAntigravityRateLimitDiagnostics("/v1/responses", attempt+1, account, logModel, attemptEffectiveModel, resp.StatusCode, errBody, resp, decision)
 				shouldRetry := shouldRetryHTTPStatus(resp.StatusCode, errBody, &generalRetries, &rateLimitRetries, maxRetries, attemptMaxRateLimitRetries, continuousRetryPolicy)
 				usageTiers := resolveUsageServiceTiers("", serviceTier)
 				h.logUsageForRequest(c, &database.UsageLogInput{
@@ -7749,6 +7768,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 				AccountID: account.ID(), AttemptIndex: attempt + 1,
 			}))
 			decision := h.applyCooldownForModel(account, resp.StatusCode, errBody, resp, attemptEffectiveModel)
+			logAntigravityRateLimitDiagnostics("/v1/chat/completions", attempt+1, account, logModel, attemptEffectiveModel, resp.StatusCode, errBody, resp, decision)
 			shouldRetry := shouldRetryHTTPStatus(resp.StatusCode, errBody, &generalRetries, &rateLimitRetries, maxRetries, attemptMaxRateLimitRetries, continuousRetryPolicy)
 			usageTiers := resolveUsageServiceTiers("", serviceTier)
 			h.logUsageForRequest(c, &database.UsageLogInput{
@@ -8178,9 +8198,8 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 					}
 					finishReasonOverride = responsesIncompleteFinishReason(eventType,
 						parsed.Get("response.incomplete_details.reason").String())
-					// 从 response.output 提取 function_call 项。普通 function 的
-					// arguments 若被截断，整次上游响应按协议错误处理，不能把坏调用
-					// 返回并在下一轮继续污染历史。
+					// 已完成的调用必须含有效 JSON。长度截断时保留未写完的参数，
+					// 让客户端结合 finish_reason=length 识别这次截断。
 					var toolErr error
 					toolCalls, toolErr = ExtractToolCallsFromOutputValidated(restoreMissingResponseOutputsInEvent(data, outputCollector.Items()))
 					if toolErr != nil {
@@ -9011,6 +9030,9 @@ func (h *Handler) applyCooldownForModel(account *auth.Account, statusCode int, b
 	if account.IsKiro() {
 		return applyKiroCooldown(h.store, account, statusCode, body, model)
 	}
+	if account.IsOpenCode() {
+		return applyOpenCodeCooldown(h.store, account, statusCode, body, resp, model)
+	}
 	// Antigravity 401 is recovered by RefreshAntigravityAccount. Do not apply
 	// Codex subscription/payment semantics. 429/503 carry Google's structured
 	// quota status instead, which sizes the per-(account, model) cooldown from
@@ -9706,7 +9728,7 @@ func (h *Handler) ListModels(c *gin.Context) {
 	// historical global list only for direct/internal calls that bypass the
 	// middleware (including older embedders); a real key always gets an
 	// isolated, read-only account snapshot.
-	if row := apiKeyRowFromContext(c); row != nil {
+	if row := h.modelDiscoveryKey(c); row != nil {
 		api.SendList(c, "list", collapseAntigravityModelChoices(h.scopedModels(ctx, row)))
 		return
 	}
@@ -9748,6 +9770,9 @@ func (h *Handler) supportedModelIDs(ctx context.Context) []string {
 			}
 			if account.IsKiro() {
 				declared = KiroAccountModelIDs(account)
+			}
+			if account.IsOpenCode() {
+				declared = OpenCodeAccountModelIDs(account)
 			}
 			// 未声明 models 白名单的 Grok 账号：补默认 Grok 模型集，让 grok-4.5 等
 			// 出现在 /v1/models（否则下游客户端拉不到可用的 Grok 模型名）。
