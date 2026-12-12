@@ -223,6 +223,8 @@ type Account struct {
 	Models                  []string
 	ModelMapping            string
 	CodexClientMetadataMode string
+	// ResponsesIdentityMode controls gateway-generated identity for OpenAI Responses API accounts.
+	ResponsesIdentityMode string
 	// CodexPassthroughMode 是 OpenAI Responses 中转账号的 Codex 身份透传档位
 	// （off / auto / always），见 codex passthrough 常量定义。
 	CodexPassthroughMode string
@@ -819,10 +821,30 @@ func (a *Account) EffectiveAccountID() string {
 	}
 	a.mu.RLock()
 	defer a.mu.RUnlock()
+	return a.effectiveAccountIDLocked()
+}
+
+func (a *Account) effectiveAccountIDLocked() string {
 	if v := openaiidentity.WorkspaceOverrideFromHeaders(a.CustomHeaders); v != "" {
 		return v
 	}
 	return strings.TrimSpace(a.AccountID)
+}
+
+// CodexOAuthCredentials snapshots the bearer token and workspace for official
+// Codex accounts. Legacy records have no upstream_type. Relay or agent identity
+// records must not supply their credentials to an official OAuth-only endpoint.
+func (a *Account) CodexOAuthCredentials() (token, workspace string) {
+	if a == nil {
+		return "", ""
+	}
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	upstream := strings.TrimSpace(a.UpstreamType)
+	if (upstream != "" && !strings.EqualFold(upstream, "codex")) || strings.EqualFold(strings.TrimSpace(a.CodexAuthMode), CodexAuthModeAgentIdentity) {
+		return "", ""
+	}
+	return strings.TrimSpace(a.AccessToken), a.effectiveAccountIDLocked()
 }
 
 // AccountIDOverridden 判断自定义请求头是否把流量导向了与 OAuth 身份不同的空间。
@@ -4145,6 +4167,7 @@ type Store struct {
 	codexWSStatelessSlots           atomic.Int64 // 每账号空白上游 WS 槽位预算，默认 8
 	codexWSDownstreamKeepaliveSlots atomic.Int64
 	overflowAutoCompactEnabled      atomic.Bool // 上下文超窗自动摘要重试（实验性，默认关闭，issue #415）
+	disableChatCompletions          atomic.Bool // 全局禁用 /v1/chat/completions 端点（默认关闭，issue #807）
 	compactViaResponsesEnabled      atomic.Bool // /v1/responses/compact 改写为 /responses body-signal 压缩，默认关闭
 	firstTokenExcludesWsAcquire     atomic.Bool // 落库 first_token_ms 扣除 WS 取连耗时，默认关闭
 
@@ -4982,6 +5005,7 @@ func NewStore(db *database.DB, tc cache.TokenCache, settings *database.SystemSet
 	s.codexWSStatelessSlots.Store(int64(database.NormalizeCodexWSStatelessSlots(settings.CodexWSStatelessSlots)))
 	s.SetCodexWSDownstreamKeepaliveSlots(settings.CodexWSDownstreamKeepaliveSlots)
 	s.overflowAutoCompactEnabled.Store(settings.OverflowAutoCompactEnabled)
+	s.disableChatCompletions.Store(settings.DisableChatCompletions)
 	s.compactViaResponsesEnabled.Store(settings.CompactViaResponsesEnabled)
 	s.codexPreflightSSEPassthroughEnabled.Store(settings.CodexPreflightSSEPassthroughEnabled)
 	s.firstTokenExcludesWsAcquire.Store(settings.FirstTokenExcludesWsAcquire)
@@ -5339,6 +5363,22 @@ func (s *Store) OverflowAutoCompactEnabled() bool {
 		return false
 	}
 	return s.overflowAutoCompactEnabled.Load()
+}
+
+// SetDisableChatCompletions 设置是否全局禁用 /v1/chat/completions 端点。
+func (s *Store) SetDisableChatCompletions(disabled bool) {
+	if s == nil {
+		return
+	}
+	s.disableChatCompletions.Store(disabled)
+}
+
+// DisableChatCompletions 返回是否全局禁用 /v1/chat/completions 端点。
+func (s *Store) DisableChatCompletions() bool {
+	if s == nil {
+		return false
+	}
+	return s.disableChatCompletions.Load()
 }
 
 // SetCompactViaResponsesEnabled 设置是否把 /v1/responses/compact 改写为 /responses body-signal 压缩。
@@ -6263,6 +6303,7 @@ func (s *Store) buildAccountFromRow(ctx context.Context, row *database.AccountRo
 	modelState := row.CodexModelState()
 	models := normalizeModelList(modelState.Models)
 	modelMapping := strings.TrimSpace(row.GetCredential("model_mapping"))
+	responsesIdentityMode := NormalizeResponsesIdentityMode(row.GetCredential(ResponsesIdentityModeCredentialKey))
 	codexClientMetadataMode := NormalizeCodexClientMetadataMode(row.GetCredential("codex_client_metadata_mode"))
 	codexPassthroughMode := NormalizeCodexPassthroughMode(row.GetCredential("codex_passthrough_mode"))
 	codexFingerprintMode := NormalizeCodexFingerprintMode(row.GetCredential(CodexFingerprintModeCredentialKey))
@@ -6312,6 +6353,7 @@ func (s *Store) buildAccountFromRow(ctx context.Context, row *database.AccountRo
 		codexModelsSource:            modelState.Source,
 		codexModelsRevision:          modelState.Revision,
 		ModelMapping:                 modelMapping,
+		ResponsesIdentityMode:        responsesIdentityMode,
 		CodexClientMetadataMode:      codexClientMetadataMode,
 		CodexPassthroughMode:         codexPassthroughMode,
 		ResponsesUpstreamTransport:   responsesUpstreamTransport,
@@ -6695,6 +6737,7 @@ func openAIResponsesRuntimeConfigDiffers(acc *Account, row *database.AccountRow)
 		strings.TrimSpace(acc.APIKey) != strings.TrimSpace(row.GetCredential("api_key")) ||
 		!stringSliceEqual(acc.Models, normalizeModelList(row.GetCredentialStringSlice("models"))) ||
 		strings.TrimSpace(acc.ModelMapping) != strings.TrimSpace(row.GetCredential("model_mapping")) ||
+		NormalizeResponsesIdentityMode(acc.ResponsesIdentityMode) != NormalizeResponsesIdentityMode(row.GetCredential(ResponsesIdentityModeCredentialKey)) ||
 		NormalizeCodexClientMetadataMode(acc.CodexClientMetadataMode) != NormalizeCodexClientMetadataMode(row.GetCredential("codex_client_metadata_mode")) ||
 		NormalizeOpenAIResponsesUpstreamTransport(acc.ResponsesUpstreamTransport) != NormalizeOpenAIResponsesUpstreamTransport(row.GetCredential(OpenAIResponsesUpstreamTransportCredentialKey)) ||
 		strings.TrimSpace(acc.ProxyURL) != strings.TrimSpace(row.ProxyURL) ||
@@ -10638,6 +10681,7 @@ func (s *Store) applyOpenAIResponsesConfig(ctx context.Context, row *database.Ac
 	acc.CodexClientMetadataMode = NormalizeCodexClientMetadataMode(codexClientMetadataMode)
 	acc.CodexPassthroughMode = NormalizeCodexPassthroughMode(codexPassthroughMode)
 	if loadedPersistedConfig {
+		acc.ResponsesIdentityMode = NormalizeResponsesIdentityMode(row.GetCredential(ResponsesIdentityModeCredentialKey))
 		acc.ResponsesUpstreamTransport = NormalizeOpenAIResponsesUpstreamTransport(row.GetCredential(OpenAIResponsesUpstreamTransportCredentialKey))
 	}
 	acc.ProxyURL = strings.TrimSpace(proxyURL)

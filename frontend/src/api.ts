@@ -179,6 +179,14 @@ import type {
 } from './types'
 
 const BASE = '/api/admin'
+
+// Localized request-timeout message; main.tsx wires it to i18n so this module
+// stays importable from plain-node tests.
+let resolveRequestTimeoutMessage: () => string = () => '请求超时，请稍后重试'
+
+export function setRequestTimeoutMessageResolver(resolver: () => string): void {
+  resolveRequestTimeoutMessage = resolver
+}
 export const ADMIN_AUTH_REQUIRED_EVENT = 'codex2api:admin-auth-required'
 const ADMIN_AUTH_RESET_KEY = 'admin_auth_reset_at'
 
@@ -267,7 +275,7 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
     })
   } catch (err) {
     if (timeoutId !== undefined && err instanceof DOMException && err.name === 'AbortError') {
-      throw new Error('请求超时，请稍后重试')
+      throw new Error(resolveRequestTimeoutMessage())
     }
     throw err
   } finally {
@@ -624,6 +632,21 @@ export interface ModelTraceBankUpdateResult extends ModelTraceBankStatus {
   message: string
   added_models?: string[]
   removed_models?: string[]
+}
+
+export interface IPGeoDatabaseStatus {
+  installed: boolean
+  revision?: string
+  source_url?: string
+  size_bytes?: number
+  created_at?: number
+  installed_at?: string
+  default_url: string
+}
+
+export interface IPGeoDatabaseUpdateResult extends IPGeoDatabaseStatus {
+  updated: boolean
+  message: string
 }
 
 export const api = {
@@ -1840,6 +1863,10 @@ export const api = {
   updateModelTraceBank: () =>
     request<ModelTraceBankUpdateResult>('/modeltrace/bank/update', { method: 'POST', timeoutMs: 120_000 }),
   resetModelTraceBank: () => request<ModelTraceBankStatus>('/modeltrace/bank', { method: 'DELETE' }),
+  getIPGeoDatabase: () => request<IPGeoDatabaseStatus>('/ip-geo'),
+  updateIPGeoDatabase: (url: string) =>
+    request<IPGeoDatabaseUpdateResult>('/ip-geo/update', { method: 'POST', body: JSON.stringify({ url }), timeoutMs: 270_000 }),
+  deleteIPGeoDatabase: () => request<IPGeoDatabaseStatus>('/ip-geo', { method: 'DELETE' }),
 	updateOfficialPricingSyncConfig: (config: Pick<OfficialPricingSyncConfig, 'enabled' | 'interval_minutes' | 'include_openai' | 'include_grok' | 'include_claude'>) =>
 		request<OfficialPricingSyncConfig>('/model-pricing/official-sync/config', {
 			method: 'PUT',

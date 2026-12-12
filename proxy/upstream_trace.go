@@ -14,20 +14,25 @@ import (
 
 type upstreamTraceContextKey struct{}
 type upstreamTraceAttempt struct {
-	accountID int64
-	requestID string
-	proxy     auth.ProxyAuditLabel
+	accountID         int64
+	requestID         string
+	imagegenRequestID string
+	proxy             auth.ProxyAuditLabel
 	// upstreamTurnState 是上游响应回带的 X-Codex-Turn-State，空串表示没有。
 	upstreamTurnState string
+	// HTTP 分段计时（issue #969），均为相对 client.Do 起点的累计毫秒，0=未观测到。
+	phases upstreamPhaseTiming
 }
 
 type upstreamTraceSnapshot struct {
 	RequestID         string
 	accountID         int64
 	UpstreamRequestID string
+	ImagegenRequestID string
 	Proxy             auth.ProxyAuditLabel
 	InjectedTurnState string
 	UpstreamTurnState string
+	Phases            upstreamPhaseTiming
 }
 
 func snapshotUpstreamTrace(ctx context.Context) upstreamTraceSnapshot {
@@ -41,8 +46,10 @@ func snapshotUpstreamTrace(ctx context.Context) upstreamTraceSnapshot {
 	if a.current != nil {
 		result.accountID = a.current.accountID
 		result.UpstreamRequestID = a.current.requestID
+		result.ImagegenRequestID = a.current.imagegenRequestID
 		result.Proxy = a.current.proxy
 		result.UpstreamTurnState = a.current.upstreamTurnState
+		result.Phases = a.current.phases
 	}
 	return result
 }
@@ -51,10 +58,12 @@ func (s upstreamTraceSnapshot) apply(input *database.UsageLogInput) {
 	input.RequestID = s.RequestID
 	if s.accountID == input.AccountID {
 		input.UpstreamRequestID = s.UpstreamRequestID
+		input.ImagegenRequestID = s.ImagegenRequestID
 		input.UpstreamProxyID = s.Proxy.ID
 		input.UpstreamProxyName = s.Proxy.Name
 		input.InjectedTurnState = s.InjectedTurnState
 		input.UpstreamTurnState = s.UpstreamTurnState
+		s.Phases.apply(input)
 	}
 }
 
@@ -145,6 +154,7 @@ func beginUpstreamTrace(ctx context.Context, account *auth.Account, proxyURL str
 		defer a.mu.Unlock()
 		if a.current == attempt {
 			attempt.requestID = id
+			attempt.imagegenRequestID = security.SafeTruncate(strings.TrimSpace(resp.Header.Get("X-Codex-Imagegen-Request-Id")), 128)
 			if turnState != "" {
 				attempt.upstreamTurnState = turnState
 			}
@@ -168,6 +178,7 @@ func noteUpstreamTurnState(ctx context.Context, state string) {
 
 func doTracedUpstreamRequest(client *http.Client, req *http.Request, account *auth.Account, proxyURL string) (*http.Response, error) {
 	record := beginUpstreamTrace(req.Context(), account, proxyURL, false)
+	req = withUpstreamPhaseTrace(req)
 	resp, err := client.Do(req)
 	record(resp)
 	return resp, err
@@ -189,8 +200,10 @@ func populateUpstreamTrace(c *gin.Context, input *database.UsageLogInput) {
 	input.RequestID = a.requestID
 	if current := a.current; current != nil && current.accountID == input.AccountID {
 		input.UpstreamRequestID = current.requestID
+		input.ImagegenRequestID = current.imagegenRequestID
 		input.UpstreamProxyID = current.proxy.ID
 		input.UpstreamProxyName = current.proxy.Name
 		input.UpstreamTurnState = current.upstreamTurnState
+		current.phases.apply(input)
 	}
 }

@@ -302,6 +302,7 @@ Codex2API separates infrastructure configuration (`.env` / environment variables
 | `CACHE_DRIVER` | `redis` | `redis` or `memory` |
 | `REDIS_ADDR` / `USERNAME` / `PASSWORD` / `DB` / `TLS` | — | Redis connection (`rediss://...` recommended for managed TLS Redis such as Aiven/Upstash) |
 | `TZ` | `UTC` | Container/runtime timezone (e.g. `Asia/Shanghai`) |
+| `CODEX_LANG` | `zh` | Language for server logs and API error/status messages: `zh`, `zh-TW`, `en` or `ja`. The admin UI asks for its own UI language per request (`X-Codex-Lang`); downstream API clients opt in with `X-Codex-Lang` (`Accept-Language` is ignored for API responses). Untranslated messages fall back to Chinese (`ja` falls back to English first) |
 
 ### Authentication Priority
 
@@ -348,7 +349,7 @@ git pull && docker compose pull && docker compose up -d && docker compose logs -
 
 ### Local Development
 
-Prerequisites: **Go 1.26.11+**, **Node.js 22.12+**.
+Prerequisites: **Go 1.26.12+**, **Node.js 22.12+**.
 
 ```bash
 # Build embedded frontend (required before first `go run .`)

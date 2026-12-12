@@ -343,6 +343,8 @@ export interface ToastState {
 }
 
 export type AccountStatus = 'active' | 'ready' | 'cooldown' | 'error' | 'refreshing' | 'paused' | 'quota_paused' | string
+/** OpenAI Responses 中转账号的请求身份，默认 codex；api 不生成 Codex 身份。 */
+export type ResponsesIdentityMode = 'codex' | 'api'
 export type CodexClientMetadataMode = 'auto' | 'always' | 'off'
 /** OpenAI Responses 中转账号的 Codex 身份透传档位，默认 off（不透传）。 */
 export type CodexPassthroughMode = 'off' | 'auto' | 'always'
@@ -545,6 +547,7 @@ export interface AccountRow {
   models?: string[]
   models_source?: 'manual' | 'upstream'
   model_mapping?: string
+  responses_identity_mode?: ResponsesIdentityMode
   codex_client_metadata_mode?: CodexClientMetadataMode
   codex_passthrough_mode?: CodexPassthroughMode
   responses_upstream_transport?: ResponsesUpstreamTransport
@@ -1211,6 +1214,7 @@ export interface AddOpenAIResponsesAccountRequest {
   balance_query_url?: string
   models: string[]
   model_mapping?: string
+  responses_identity_mode?: ResponsesIdentityMode
   codex_client_metadata_mode?: CodexClientMetadataMode
   codex_passthrough_mode?: CodexPassthroughMode
   responses_upstream_transport?: ResponsesUpstreamTransport
@@ -1225,6 +1229,7 @@ export interface UpdateOpenAIResponsesAccountRequest {
   balance_query_url?: string
   models: string[]
   model_mapping?: string
+  responses_identity_mode?: ResponsesIdentityMode
   codex_client_metadata_mode?: CodexClientMetadataMode
   codex_passthrough_mode?: CodexPassthroughMode
   responses_upstream_transport?: ResponsesUpstreamTransport
@@ -1233,6 +1238,7 @@ export interface UpdateOpenAIResponsesAccountRequest {
 }
 
 export interface FetchOpenAIResponsesModelsRequest {
+  responses_identity_mode?: ResponsesIdentityMode
   account_id?: number
   base_url: string
   api_key: string
@@ -2414,6 +2420,7 @@ export interface SystemSettings {
   codex_overload_window_minutes: number
   codex_continue_thinking_enabled: boolean
   overflow_auto_compact_enabled: boolean
+  disable_chat_completions: boolean
   compact_via_responses_enabled: boolean
   codex_preflight_sse_passthrough_enabled: boolean
   codex_continue_max_rounds: number
@@ -2504,6 +2511,9 @@ export interface SystemSettings {
   prompt_filter_strict_threshold: number
   prompt_filter_strict_terminal_enabled: boolean
   prompt_filter_advanced_config: string
+  /** Configured scope, even when Prompt inspection is off. Write via the advanced-config record_scope field. */
+  prompt_filter_record_scope?: PromptRecordScope
+  prompt_request_recording_enabled?: boolean
   prompt_filter_log_matches: boolean
   prompt_filter_max_text_length: number
   prompt_filter_sensitive_words: string
@@ -2521,6 +2531,7 @@ export interface SystemSettings {
   prompt_filter_review_fail_closed: boolean
   client_compat_mode: 'preserve' | 'auto' | 'force' | string
   codex_min_cli_version: string
+  codex_images_native_enabled: boolean
   codex_images_main_model: string
   codex_images_default_main_model?: string
   codex_cli_version_sync_enabled: boolean
@@ -3217,6 +3228,22 @@ export function readAdvancedConfigPath(
   return current
 }
 
+/** Smallest JSON merge patch from the saved document to the edited draft. */
+export function diffAdvancedConfigObjects(saved: AdvancedConfigObject, draft: AdvancedConfigObject): AdvancedConfigObject {
+  const patch: AdvancedConfigObject = Object.create(null)
+  for (const key of new Set([...Object.keys(saved), ...Object.keys(draft)])) {
+    const before = Object.prototype.hasOwnProperty.call(saved, key) ? saved[key] : undefined
+    const after = Object.prototype.hasOwnProperty.call(draft, key) ? draft[key] : undefined
+    if (isAdvancedConfigObject(before) && isAdvancedConfigObject(after)) {
+      const changes = diffAdvancedConfigObjects(before, after)
+      if (Object.keys(changes).length) patch[key] = changes
+    } else if (JSON.stringify(before) !== JSON.stringify(after)) {
+      patch[key] = after ?? null
+    }
+  }
+  return patch
+}
+
 /**
  * Apply only explicitly edited JSON paths to a freshly parsed document. This
  * preserves unknown top-level and nested fields, including future enum values.
@@ -3794,6 +3821,7 @@ export interface UsageLog {
   // 上游渠道(codex/grok),写入时固化;历史行回填,可能为空
   channel?: string
   client_ip: string
+  client_ip_location?: string
   client_user_agent: string
   upstream_user_agent: string
   user_agent_overridden: boolean
@@ -3806,6 +3834,10 @@ export interface UsageLog {
   effective_model: string
   daybreak_program?: string
   /** 上游响应自报的模型名（未自报/历史行为空）。 */
+  image_sent_model?: string
+  image_reported_model?: string
+  image_driver_model?: string
+  imagegen_request_id?: string
   upstream_response_model?: string
   /** 三态：undefined/null=上游未自报无法比对；true/false=自报与实发是否一致。 */
   upstream_model_mismatch?: boolean | null
@@ -3819,6 +3851,10 @@ export interface UsageLog {
   reasoning_tokens: number
   first_token_ms: number
   ws_acquire_ms?: number
+  upstream_connect_ms?: number
+  upstream_sent_ms?: number
+  upstream_header_ms?: number
+  upstream_first_token_ms?: number
   reasoning_effort: string
   inbound_endpoint: string
   upstream_endpoint: string
@@ -4099,6 +4135,8 @@ export interface APIKeyLimits {
   disable_image_generation?: boolean
   /** 图片工具策略：""/"allow" 放行、"strip" 剥离后继续文本请求、"block" 命中即 403。 */
   image_generation_policy?: "allow" | "strip" | "block"
+  /** /v1/chat/completions 端点策略："" 跟随全局设置、"allow" 显式允许、"block" 禁止（403）。 */
+  chat_completions_policy?: "allow" | "block"
   upstream_channel?: UpstreamChannel
   /** 允许该 Key 使用 ChatGPT Live（/v1/live）。新建自动/Codex 渠道 Key 默认开启。 */
   allow_live?: boolean
@@ -4665,6 +4703,9 @@ export interface PromptRequestRecord {
 export interface PromptRequestPage {
   records: PromptRequestRecord[]
   next_before: number
+  inspection_enabled: boolean
+  record_scope: PromptRecordScope
+  /** Legacy status: true only when full recording is currently effective. */
   enabled: boolean
   retention_days: number
 }
@@ -4679,9 +4720,19 @@ export interface PromptRequestKeyRecording {
   excluded: boolean
 }
 
+export const PROMPT_RECORD_SCOPES = ['events', 'snippets', 'full'] as const
+export type PromptRecordScope = typeof PROMPT_RECORD_SCOPES[number]
+
+export function normalizePromptRecordScope(value: unknown): PromptRecordScope {
+  return value === 'snippets' || value === 'full' ? value : 'events'
+}
+
 export interface PromptRequestConversationPage {
   groups: PromptRequestConversation[]
   next_before: number
+  inspection_enabled: boolean
+  record_scope: PromptRecordScope
+  /** Legacy status: true only when full recording is currently effective. */
   enabled: boolean
   retention_days: number
 }
