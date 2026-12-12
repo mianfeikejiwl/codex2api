@@ -19,10 +19,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           fetch-depth: 0
-          token: ${{ secrets.GITHUB_TOKEN }}
+          # 关键：必须用 PAT（细粒度：Contents=Read/Write + Workflows=Read/Write），
+          # 不能用 GITHUB_TOKEN。上游的合并内容包含 .github/workflows/*.yml 的新增/修改，
+          # GITHUB_TOKEN 属于 GitHub App 令牌，没有 workflows 权限，push 会被拒绝：
+          #   refusing to allow a GitHub App to create or update workflow
+          #   `.github/workflows/codeql.yml` without `workflows` permission
+          token: ${{ secrets.SYNC_TOKEN }}
 
       - name: Merge upstream into fork
         env:
@@ -62,4 +67,19 @@ jobs:
             git commit --no-edit
           fi
 
-          git push origin "HEAD:${TARGET_BRANCH}"
+          # 把 push 失败的原因显式暴露出来，避免只看到 "exit code 1" 靠猜。
+          set +e
+          git push origin "HEAD:${TARGET_BRANCH}" 2>&1 | tee /tmp/push.log
+          push_status="${PIPESTATUS[0]}"
+          set -e
+          if [ "$push_status" -ne 0 ]; then
+            if grep -q 'without .workflows. permission' /tmp/push.log; then
+              echo "::error::push 被拒：令牌没有 workflows 权限。secrets.SYNC_TOKEN 必须是带 Workflows=Read/Write 的 PAT，GITHUB_TOKEN 无法获得该权限。"
+            elif grep -qE 'Permission to .* denied|returned error: 40[13]' /tmp/push.log; then
+              echo "::error::push 被拒：令牌没有 Contents 写权限。检查 PAT 权限，或仓库 Settings → Actions → General → Workflow permissions 设为 Read and write。"
+            else
+              echo "::error::push 失败，详见上方 git 输出。"
+            fi
+            exit 1
+          fi
+          echo "已推送：$(git rev-parse --short HEAD) -> origin/${TARGET_BRANCH}"
