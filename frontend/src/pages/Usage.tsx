@@ -1,3 +1,4 @@
+import { isAstra63 } from '../lib/astra'
 import { ImageBillingCost } from '../components/image-studio/ImageBillingCost'
 import { mediaBillingUnit, type MediaBillingUnit } from '../lib/imageBilling'
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
@@ -395,6 +396,7 @@ function UsageCostCell({ log }: { log: UsageLog }) {
   const userBilled = safeNumber(log.user_billed)
   const totalCost = safeNumber(log.total_cost)
   const displayCost = userBilled > 0 ? userBilled : accountBilled
+  const astra = isAstra63(log.effective_model || log.model)
   const longContextThreshold = safeNumber(log.long_context_threshold)
   const requestedTier = log.requested_service_tier || ''
   // legacy 行（三字段拆分前）只有 service_tier 可用；新行 actual 为空表示上游未回传，
@@ -455,10 +457,10 @@ function UsageCostCell({ log }: { log: UsageLog }) {
             <CostTooltipRow label={t('usage.cacheReadCost')} value={formatUSD(log.cache_read_cost)} />
           )}
           {(log.cache_write_5m_tokens ?? 0) > 0 && (
-            <CostTooltipRow label={t('usage.cacheWrite5mCost')} value={formatUSD(log.cache_write_5m_cost)} />
+            <CostTooltipRow label={t(astra ? 'usage.cacheWrite30mCost' : 'usage.cacheWrite5mCost')} value={formatUSD(log.cache_write_5m_cost)} />
           )}
           {(log.cache_write_1h_tokens ?? 0) > 0 && (
-            <CostTooltipRow label={t('usage.cacheWrite1hCost')} value={formatUSD(log.cache_write_1h_cost)} />
+            <CostTooltipRow label={t(astra ? 'usage.cacheWrite12hCost' : 'usage.cacheWrite1hCost')} value={formatUSD(log.cache_write_1h_cost)} />
           )}
           {log.input_tokens > 0 && (
             <CostTooltipRow label={t('usage.inputUnitPrice')} value={formatTokenPricePerMillion(log.input_price_per_mtoken)} valueClassName="text-sky-300" />
@@ -470,10 +472,10 @@ function UsageCostCell({ log }: { log: UsageLog }) {
             <CostTooltipRow label={t('usage.cacheReadUnitPrice')} value={formatTokenPricePerMillion(log.cache_read_price_per_mtoken)} valueClassName="text-cyan-300" />
           )}
           {(log.cache_write_5m_tokens ?? 0) > 0 && (log.cache_write_5m_price_per_mtoken ?? 0) > 0 && (
-            <CostTooltipRow label={t('usage.cacheWrite5mUnitPrice')} value={formatTokenPricePerMillion(log.cache_write_5m_price_per_mtoken)} valueClassName="text-amber-300" />
+            <CostTooltipRow label={t(astra ? 'usage.cacheWrite30mUnitPrice' : 'usage.cacheWrite5mUnitPrice')} value={formatTokenPricePerMillion(log.cache_write_5m_price_per_mtoken)} valueClassName="text-amber-300" />
           )}
           {(log.cache_write_1h_tokens ?? 0) > 0 && (log.cache_write_1h_price_per_mtoken ?? 0) > 0 && (
-            <CostTooltipRow label={t('usage.cacheWrite1hUnitPrice')} value={formatTokenPricePerMillion(log.cache_write_1h_price_per_mtoken)} valueClassName="text-amber-300" />
+            <CostTooltipRow label={t(astra ? 'usage.cacheWrite12hUnitPrice' : 'usage.cacheWrite1hUnitPrice')} value={formatTokenPricePerMillion(log.cache_write_1h_price_per_mtoken)} valueClassName="text-amber-300" />
           )}
           {requestedTier && (
             <CostTooltipRow label={t('usage.requestedTier')} value={formatServiceTierLabel(t, requestedTier)} valueClassName="text-slate-200" />
@@ -1454,7 +1456,6 @@ export default function Usage() {
   const [channel, setChannel] = useUsageChannel()
   const [insightsChart, setInsightsChart] = useState<ChartAggregation | null>(null)
   const [insightsChartLoading, setInsightsChartLoading] = useState(false)
-  const insightsChartAbort = useRef<AbortController | null>(null)
 
   const insightsBucketMinutes = useMemo(() => {
     if (timeRange === 'custom' && customRange) {
@@ -1468,40 +1469,6 @@ export default function Usage() {
     if (timeRange === 'today') return 60
     return getBucketConfig((timeRange === 'custom' ? '24h' : timeRange) as TimeRangeKey).bucketMinutes
   }, [timeRange, customRange])
-
-  const loadInsightsChart = useCallback(async () => {
-    if (!showAnalysis) return
-    insightsChartAbort.current?.abort()
-    const controller = new AbortController()
-    insightsChartAbort.current = controller
-    setInsightsChartLoading(true)
-    try {
-      const { start, end } = resolveRangeISO(timeRange, customRange)
-      const res = await api.getChartData({
-        start,
-        end,
-        bucketMinutes: insightsBucketMinutes,
-        channel: channel || undefined,
-        signal: controller.signal,
-      })
-      if (!controller.signal.aborted) {
-        setInsightsChart(res)
-      }
-    } catch {
-      // 静默容错，不影响日志明细与卡片
-    } finally {
-      if (!controller.signal.aborted) {
-        setInsightsChartLoading(false)
-      }
-    }
-  }, [showAnalysis, timeRange, customRange, insightsBucketMinutes, channel])
-
-  useEffect(() => {
-    void loadInsightsChart()
-    return () => {
-      insightsChartAbort.current?.abort()
-    }
-  }, [loadInsightsChart])
 
   // 搜索防抖：输入停止 400ms 后触发查询
   const handleSearchChange = useCallback((value: string) => {
@@ -1528,7 +1495,7 @@ export default function Usage() {
     }
   }, [])
 
-  // 维度筛选(时间范围 + 账号/密钥/模型/端点/搜索/形态):顶部区间卡片与下方请求记录共用。
+  // 维度筛选(时间范围 + 账号/密钥/模型/端点/搜索/形态):区间卡片、趋势图与下方请求记录共用。
   // 状态类筛选(成功/错误/状态码)单独拼进列表参数,不影响卡片——卡片本身就按成功/错误拆分。
   const buildDimensionFilterParams = useCallback(() => {
     const { start, end } = resolveRangeISO(timeRange, customRange)
@@ -1575,19 +1542,21 @@ export default function Usage() {
 
   const loadStats = useCallback(async () => {
     const version = statsFiltersVersionRef.current
+    const filters = statsFilterParamsRef.current()
     const [stats, settings] = await Promise.all([
-      api.getUsageStats(statsFilterParamsRef.current()),
+      api.getUsageStats(filters),
       api.getSettings().catch((): SystemSettings | null => null),
     ])
-    return { stats, settings, version }
+    return { stats, settings, version, filters }
   }, [])
 
   const { data, loading, error, reload, reloadSilently } = useDataLoader<{
     stats: UsageStats | null
     settings: SystemSettings | null
     version: number
+    filters: ReturnType<typeof buildDimensionFilterParams> | null
   }>({
-    initialData: { stats: null, settings: null, version: 0 },
+    initialData: { stats: null, settings: null, version: 0, filters: null },
     load: loadStats,
     onError: setStatsLoadError,
   })
@@ -1701,6 +1670,29 @@ export default function Usage() {
   // 不能让旧区间的数字顶着新区间的标签显示。
   const statsOutdated = data.version !== statsFiltersVersion
   const statsOutdatedFailed = statsOutdated && statsLoadError !== null
+
+  // 跟随已返回的统计快照刷新，复用同一组起止时间和维度。切换筛选后不再展示旧趋势。
+  useEffect(() => {
+    if (!showAnalysis || statsOutdated || !data.filters) {
+      setInsightsChart(null)
+      return
+    }
+    const controller = new AbortController()
+    setInsightsChartLoading(true)
+    void api.getChartData({
+      ...data.filters,
+      bucketMinutes: insightsBucketMinutes,
+      signal: controller.signal,
+    }).then((chart) => {
+      if (!controller.signal.aborted) setInsightsChart(chart)
+    }).catch(() => {
+      if (!controller.signal.aborted) setInsightsChart(null)
+    }).finally(() => {
+      if (!controller.signal.aborted) setInsightsChartLoading(false)
+    })
+    return () => controller.abort()
+  }, [showAnalysis, statsOutdated, data.filters, insightsBucketMinutes])
+
   const showFullUsageNumbers = settings?.show_full_usage_numbers ?? false
   const showUpstreamModelMismatch = settings?.show_upstream_model_mismatch !== false
   showUpstreamModelMismatchRef.current = showUpstreamModelMismatch
@@ -1726,7 +1718,7 @@ export default function Usage() {
   const cumulativeUserBilled = stats?.total_user_billed ?? 0
   const rangeRequests = stats?.today_requests ?? 0
   const rangeTokens = stats?.today_tokens ?? 0
-  const rangePromptTokens = stats?.today_prompt_tokens ?? 0
+  const rangeInputTokens = stats?.today_input_tokens ?? stats?.today_prompt_tokens ?? 0
   const rangeCompletionTokens = stats?.today_completion_tokens ?? 0
   const rangeAccountBilled = stats?.today_account_billed ?? 0
   const rangeUserBilled = stats?.today_user_billed ?? 0
@@ -1942,7 +1934,7 @@ export default function Usage() {
                 {formatTokens(rangeTokens, showFullUsageNumbers)}
               </div>
               <div className="mt-auto flex flex-wrap items-center gap-x-2 gap-y-0.5 border-t border-border/45 pt-2 text-[11px] leading-snug text-muted-foreground tabular-nums">
-                <span>↓{formatTokens(rangePromptTokens, showFullUsageNumbers)}</span>
+                <span>↓{formatTokens(rangeInputTokens, showFullUsageNumbers)}</span>
                 <span>↑{formatTokens(rangeCompletionTokens, showFullUsageNumbers)}</span>
                 <span>· {t('usage.cumulative')} {formatTokens(cumulativeTokens, showFullUsageNumbers)}</span>
               </div>
@@ -2328,121 +2320,123 @@ export default function Usage() {
               ) : null}
 
               {showAdvancedFilters ? (
-                <div className="mt-3 grid grid-cols-1 gap-2 border-t border-border/70 pt-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
-                  <Select
-                    compact
-                    value={filterEndpoint}
-                    onValueChange={(value) => { setFilterEndpoint(value); setPage(1) }}
-                    placeholder={t('usage.allEndpoints')}
-                    options={[
-                      { label: t('usage.allEndpoints'), value: '' },
-                      { label: '/v1/chat/completions', value: '/v1/chat/completions' },
-                      { label: '/v1/responses', value: '/v1/responses' },
-                      { label: '/v1/images/generations', value: '/v1/images/generations' },
-                      { label: '/v1/images/edits', value: '/v1/images/edits' },
-                      { label: '/v1/messages', value: '/v1/messages' },
-                    ]}
-                  />
-                  <Select
-                    compact
-                    value={filterType}
-                    onValueChange={(value) => { setFilterType(value as UsageTypeFilter); setPage(1) }}
-                    placeholder={t('usage.allTypes')}
-                    options={[
-                      { label: t('usage.allTypes'), value: '' },
-                      { label: 'Stream', value: 'stream' },
-                      { label: 'Sync', value: 'sync' },
-                      { label: t('usage.compactionTrigger'), value: 'compact' },
-                      { label: t('usage.compactionHistory'), value: 'history' },
-                    ]}
-                  />
-                  <Select
-                    compact
-                    value={filterErrorKind}
-                    onValueChange={(value) => { setFilterErrorKind(value); setPage(1) }}
-                    placeholder={t('usage.allErrorKinds')}
-                    options={[
-                      { label: t('usage.allErrorKinds'), value: '' },
-                      { label: 'rate_limited_model', value: 'rate_limited_model' },
-                      { label: 'client', value: 'client' },
-                      { label: 'server', value: 'server' },
-                      { label: 'unauthorized', value: 'unauthorized' },
-                      { label: 'transport', value: 'transport' },
-                      { label: 'usage_limit', value: 'usage_limit' },
-                      { label: 'payment_required', value: 'payment_required' },
-                      { label: 'cyber_policy', value: 'cyber_policy' },
-                      { label: 'upstream_error', value: 'upstream_error' },
-                      { label: 'upstream_timeout', value: 'upstream_timeout' },
-                    ]}
-                  />
-                  <Select
-                    compact
-                    value={filterRetry}
-                    onValueChange={(value) => { setFilterRetry(value as UsageRetryFilter); setPage(1) }}
-                    placeholder={t('usage.allAttempts')}
-                    options={[
-                      { label: t('usage.allAttempts'), value: '' },
-                      { label: t('usage.initialRequests'), value: 'false' },
-                      { label: t('usage.retryRequests'), value: 'true' },
-                    ]}
-                  />
-                  <Select
-                    compact
-                    value={filterTransport}
-                    onValueChange={(value) => { setFilterTransport(value as UsageTransportFilter); setPage(1) }}
-                    placeholder={t('usage.allTransports')}
-                    options={[
-                      { label: t('usage.allTransports'), value: '' },
-                      { label: 'HTTP', value: 'http' },
-                      { label: 'WebSocket', value: 'ws' },
-                    ]}
-                  />
-                  <div className="flex min-w-0 gap-2">
-                  {showFastFilter ? (
+                <div className="mt-3 space-y-2 border-t border-border/70 pt-3">
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5">
+                    <Select
+                      compact
+                      value={filterEndpoint}
+                      onValueChange={(value) => { setFilterEndpoint(value); setPage(1) }}
+                      placeholder={t('usage.allEndpoints')}
+                      options={[
+                        { label: t('usage.allEndpoints'), value: '' },
+                        { label: '/v1/chat/completions', value: '/v1/chat/completions' },
+                        { label: '/v1/responses', value: '/v1/responses' },
+                        { label: '/v1/images/generations', value: '/v1/images/generations' },
+                        { label: '/v1/images/edits', value: '/v1/images/edits' },
+                        { label: '/v1/messages', value: '/v1/messages' },
+                      ]}
+                    />
+                    <Select
+                      compact
+                      value={filterType}
+                      onValueChange={(value) => { setFilterType(value as UsageTypeFilter); setPage(1) }}
+                      placeholder={t('usage.allTypes')}
+                      options={[
+                        { label: t('usage.allTypes'), value: '' },
+                        { label: 'Stream', value: 'stream' },
+                        { label: 'Sync', value: 'sync' },
+                        { label: t('usage.compactionTrigger'), value: 'compact' },
+                        { label: t('usage.compactionHistory'), value: 'history' },
+                      ]}
+                    />
+                    <Select
+                      compact
+                      value={filterErrorKind}
+                      onValueChange={(value) => { setFilterErrorKind(value); setPage(1) }}
+                      placeholder={t('usage.allErrorKinds')}
+                      options={[
+                        { label: t('usage.allErrorKinds'), value: '' },
+                        { label: 'rate_limited_model', value: 'rate_limited_model' },
+                        { label: 'client', value: 'client' },
+                        { label: 'server', value: 'server' },
+                        { label: 'unauthorized', value: 'unauthorized' },
+                        { label: 'transport', value: 'transport' },
+                        { label: 'usage_limit', value: 'usage_limit' },
+                        { label: 'payment_required', value: 'payment_required' },
+                        { label: 'cyber_policy', value: 'cyber_policy' },
+                        { label: 'upstream_error', value: 'upstream_error' },
+                        { label: 'upstream_timeout', value: 'upstream_timeout' },
+                      ]}
+                    />
+                    <Select
+                      compact
+                      value={filterRetry}
+                      onValueChange={(value) => { setFilterRetry(value as UsageRetryFilter); setPage(1) }}
+                      placeholder={t('usage.allAttempts')}
+                      options={[
+                        { label: t('usage.allAttempts'), value: '' },
+                        { label: t('usage.initialRequests'), value: 'false' },
+                        { label: t('usage.retryRequests'), value: 'true' },
+                      ]}
+                    />
+                    <Select
+                      compact
+                      value={filterTransport}
+                      onValueChange={(value) => { setFilterTransport(value as UsageTransportFilter); setPage(1) }}
+                      placeholder={t('usage.allTransports')}
+                      options={[
+                        { label: t('usage.allTransports'), value: '' },
+                        { label: 'HTTP', value: 'http' },
+                        { label: 'WebSocket', value: 'ws' },
+                      ]}
+                    />
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {showFastFilter ? (
+                      <button
+                        type="button"
+                        onClick={() => { setFilterFast(filterFast === 'true' ? '' : 'true'); setPage(1) }}
+                        className={cn(
+                          'inline-flex h-8 shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-lg border px-2.5 text-[13px] font-medium transition-colors',
+                          filterFast === 'true'
+                            ? 'border-blue-500/40 bg-blue-500/12 text-blue-600 dark:bg-blue-500/20 dark:text-blue-400'
+                            : 'border-border bg-background text-muted-foreground hover:bg-muted/50 hover:text-foreground',
+                        )}
+                      >
+                        <Zap className="size-3.5 shrink-0" />
+                        Fast
+                      </button>
+                    ) : null}
                     <button
                       type="button"
-                      onClick={() => { setFilterFast(filterFast === 'true' ? '' : 'true'); setPage(1) }}
+                      title={t('usage.ultraModeHint')}
+                      onClick={() => { setFilterUltra(filterUltra === 'true' ? '' : 'true'); setPage(1) }}
                       className={cn(
-                        'inline-flex h-8 min-w-0 flex-1 items-center justify-center gap-1 rounded-lg border px-2.5 text-[13px] font-medium transition-colors',
-                        filterFast === 'true'
-                          ? 'border-blue-500/40 bg-blue-500/12 text-blue-600 dark:bg-blue-500/20 dark:text-blue-400'
+                        'inline-flex h-8 shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-lg border px-2.5 text-[13px] font-medium transition-colors',
+                        filterUltra === 'true'
+                          ? 'border-violet-500/40 bg-violet-500/12 text-violet-600 dark:bg-violet-500/20 dark:text-violet-300'
                           : 'border-border bg-background text-muted-foreground hover:bg-muted/50 hover:text-foreground',
                       )}
                     >
-                      <Zap className="size-3.5" />
-                      Fast
+                      <Sparkles className="size-3.5 shrink-0" />
+                      Ultra
                     </button>
-                  ) : null}
-                  <button
-                    type="button"
-                    title={t('usage.ultraModeHint')}
-                    onClick={() => { setFilterUltra(filterUltra === 'true' ? '' : 'true'); setPage(1) }}
-                    className={cn(
-                      'inline-flex h-8 min-w-0 flex-1 items-center justify-center gap-1 rounded-lg border px-2.5 text-[13px] font-medium transition-colors',
-                      filterUltra === 'true'
-                        ? 'border-violet-500/40 bg-violet-500/12 text-violet-600 dark:bg-violet-500/20 dark:text-violet-300'
-                        : 'border-border bg-background text-muted-foreground hover:bg-muted/50 hover:text-foreground',
-                    )}
-                  >
-                    <Sparkles className="size-3.5" />
-                    Ultra
-                  </button>
-                  {showUpstreamModelMismatch ? (
-                    <button
-                      type="button"
-                      title={t('usage.filterModelMismatchHint')}
-                      onClick={() => { setFilterModelMismatch(!filterModelMismatch); setPage(1) }}
-                      className={cn(
-                        'inline-flex h-8 min-w-0 flex-1 items-center justify-center gap-1 rounded-lg border px-2.5 text-[13px] font-medium transition-colors',
-                        filterModelMismatch
-                          ? 'border-orange-500/40 bg-orange-500/12 text-orange-600 dark:bg-orange-500/20 dark:text-orange-300'
-                          : 'border-border bg-background text-muted-foreground hover:bg-muted/50 hover:text-foreground',
-                      )}
-                    >
-                      <AlertTriangle className="size-3.5" />
-                      {t('usage.filterModelMismatch')}
-                    </button>
-                  ) : null}
+                    {showUpstreamModelMismatch ? (
+                      <button
+                        type="button"
+                        title={t('usage.filterModelMismatchHint')}
+                        onClick={() => { setFilterModelMismatch(!filterModelMismatch); setPage(1) }}
+                        className={cn(
+                          'inline-flex h-8 shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-lg border px-2.5 text-[13px] font-medium transition-colors',
+                          filterModelMismatch
+                            ? 'border-orange-500/40 bg-orange-500/12 text-orange-600 dark:bg-orange-500/20 dark:text-orange-300'
+                            : 'border-border bg-background text-muted-foreground hover:bg-muted/50 hover:text-foreground',
+                        )}
+                      >
+                        <AlertTriangle className="size-3.5 shrink-0" />
+                        {t('usage.filterModelMismatch')}
+                      </button>
+                    ) : null}
                   </div>
                 </div>
               ) : null}

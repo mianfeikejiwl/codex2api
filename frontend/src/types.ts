@@ -520,6 +520,7 @@ export interface AccountRow {
   claude_auth_kind?: ClaudeAuthKind | string
   claude_base_url?: string
   antigravity_auth_kind?: 'oauth' | 'api_key' | string
+  antigravity_declared_models?: string[]
   agent_identity?: boolean
   grok_auth_kind?: string
   /** Safe, allowlisted User-Agent observed/generated for Claude upstream calls. */
@@ -547,6 +548,7 @@ export interface AccountRow {
   models?: string[]
   models_source?: 'manual' | 'upstream'
   model_mapping?: string
+  ignore_default_tier_downgrade?: boolean
   responses_identity_mode?: ResponsesIdentityMode
   codex_client_metadata_mode?: CodexClientMetadataMode
   codex_passthrough_mode?: CodexPassthroughMode
@@ -1214,6 +1216,7 @@ export interface AddOpenAIResponsesAccountRequest {
   balance_query_url?: string
   models: string[]
   model_mapping?: string
+  ignore_default_tier_downgrade?: boolean
   responses_identity_mode?: ResponsesIdentityMode
   codex_client_metadata_mode?: CodexClientMetadataMode
   codex_passthrough_mode?: CodexPassthroughMode
@@ -1229,6 +1232,7 @@ export interface UpdateOpenAIResponsesAccountRequest {
   balance_query_url?: string
   models: string[]
   model_mapping?: string
+  ignore_default_tier_downgrade?: boolean
   responses_identity_mode?: ResponsesIdentityMode
   codex_client_metadata_mode?: CodexClientMetadataMode
   codex_passthrough_mode?: CodexPassthroughMode
@@ -1275,9 +1279,21 @@ export interface AddGrokAccountRequest {
 
 export type UpdateGrokAccountRequest = AddGrokAccountRequest
 
-export interface AntigravityModelQuota {
+export interface AntigravityCatalogModel {
+  model_id: string
+  display_name?: string
+  supports_images?: boolean
+  supports_thinking?: boolean
+  thinking_level?: string
+  thinking_budget?: number
+  recommended?: boolean
+  max_tokens?: number
+  max_output_tokens?: number
+  supported_mime_types?: Record<string, boolean>
+}
+
+export interface AntigravityModelQuota extends Partial<AntigravityCatalogModel> {
   model?: string
-  model_id?: string
   name?: string
   /** V2 契约：null 表示无事实；配合 fraction_present 区分"未观测"与"观测到耗尽"。 */
   remaining_fraction?: number | null
@@ -1285,14 +1301,6 @@ export interface AntigravityModelQuota {
   fraction_present?: boolean
   remaining_percent?: number
   reset_time?: string
-  display_name?: string
-  supports_images?: boolean
-  supports_thinking?: boolean
-  thinking_budget?: number
-  recommended?: boolean
-  max_tokens?: number
-  max_output_tokens?: number
-  supported_mime_types?: Record<string, boolean>
 }
 
 export interface AntigravityQuotaBucket {
@@ -1316,6 +1324,7 @@ export interface AntigravityQuotaGroup {
 export interface AntigravityQuotaSnapshot {
   models: Record<string, AntigravityModelQuota> | AntigravityModelQuota[]
   catalog_model_ids?: string[]
+  catalog_models?: AntigravityCatalogModel[]
   quota_groups?: AntigravityQuotaGroup[]
   groups?: AntigravityQuotaGroup[]
   subscription_tier?: string
@@ -2385,6 +2394,7 @@ export interface SystemSettings {
   auto_clean_error: boolean
   auto_clean_expired: boolean
   auto_reset_credits_on_exhaustion_enabled: boolean
+  auto_reset_credits_on_5h_exhaustion_enabled: boolean
   auto_reset_credits_enabled: boolean
   auto_reset_credits_before_expiry_min: number
   auto_activate_5h_window_enabled: boolean
@@ -2551,6 +2561,10 @@ export interface SystemSettings {
   stream_flush_interval_ms: number
   first_token_mode: 'strict' | 'loose' | string
   first_token_timeout_seconds: number
+  persistent_first_token_timeout_seconds: number
+  persistent_silence_exempt: boolean
+  background_responses_enabled: boolean
+  response_binding_ttl_hours: number
   first_token_excludes_ws_acquire: boolean
   billing_tier_policy: 'actual' | 'requested' | string
   models_list_read_max_bytes: number
